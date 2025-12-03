@@ -1,0 +1,294 @@
+#MainActivity.kt
+
+package com.example.spectralfocusteacher
+
+import android.os.Bundle
+import androidx.appcompat.app.AppCompatActivity
+
+class MainActivity : AppCompatActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        supportFragmentManager.beginTransaction()
+            .replace(R.id.container, CameraFragment())
+            .commit()
+    }
+}
+
+
+#CameraFragment.kt
+package com.example.spectralfocusteacher
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.view.*
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.*
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.Fragment
+import kotlinx.coroutines.*
+
+class CameraFragment : Fragment() {
+    private lateinit var previewView: PreviewView
+    private lateinit var tvFocus: TextView
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { if (it) startCamera() }
+
+    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+        val v = inflater.inflate(R.layout.fragment_camera, container, false)
+        previewView = v.findViewById(R.id.previewView)
+        tvFocus = v.findViewById(R.id.tvFocusScore)
+        return v
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.CAMERA)
+            != PackageManager.PERMISSION_GRANTED
+        ) permissionLauncher.launch(Manifest.permission.CAMERA)
+        else startCamera()
+    }
+
+    private fun startCamera() {
+        val providerFuture = ProcessCameraProvider.getInstance(requireContext())
+        providerFuture.addListener({
+            val provider = providerFuture.get()
+
+            val preview = Preview.Builder().build().apply {
+                setSurfaceProvider(previewView.surfaceProvider)
+            }
+
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+
+            analysis.setAnalyzer(
+                ContextCompat.getMainExecutor(requireContext()),
+                FocusAnalyzer(requireContext()) {
+                    tvFocus.post { tvFocus.text = "Focus: ${it.roundedMinuteScore ?: "--"}" }
+                    it.postureEvent?.let { pe -> FeedbackManager.posture(requireContext(), pe) }
+                    it.distractionEvent?.let { de -> FeedbackManager.distraction(requireContext(), de) }
+                }
+            )
+
+            provider.unbindAll()
+            provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, preview, analysis)
+        }, ContextCompat.getMainExecutor(requireContext()))
+    }
+}
+
+
+#FocusAnalyzer.kt
+
+package com.example.spectralfocusteacher
+
+import android.content.Context
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetectorOptions
+import java.util.concurrent.atomic.AtomicLong
+
+data class FocusSample(
+    val timestamp: Long,
+    val eyeOpen: Float?,
+    val yaw: Float?,
+    val pitch: Float?,
+    val roll: Float?,
+    val area: Float?,
+    val roundedMinuteScore: Int?,
+    val postureEvent: String?,
+    val distractionEvent: String?
+)
+class FocusAnalyzer(
+    private val ctx: Context,
+    private val callback: (FocusSample) -> Unit
+) : ImageAnalysis.Analyzer {
+
+    private val detector by lazy {
+        FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+            .enableTracking()
+            .build()
+            .let { FaceDetection.getClient(it) }
+    }
+
+    private val evaluator = FocusEvaluator()
+    private val lastTs = AtomicLong(0)
+
+    override fun analyze(image: ImageProxy) {
+        val now = System.currentTimeMillis()
+        if (now - lastTs.get() < 120) { image.close(); return }
+        lastTs.set(now)
+
+        val media = image.image ?: return image.close()
+        val input = InputImage.fromMediaImage(media, image.imageInfo.rotationDegrees)
+
+        detector.process(input)
+            .addOnSuccessListener { faces -> process(now, faces) }
+            .addOnCompleteListener { image.close() }
+    }
+
+    private fun process(ts: Long, faces: List<Face>) {
+        if (faces.isEmpty()) {
+            val s = evaluator.noFace(ts)
+            s?.let(callback)
+            return
+        }
+
+        val f = faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }!!
+        val eye = ((f.leftEyeOpenProbability ?: 0f) + (f.rightEyeOpenProbability ?: 0f)) / 2
+        val yaw = f.headEulerAngleY
+        val pitch = f.headEulerAngleX
+        val roll = f.headEulerAngleZ
+        val area = (f.boundingBox.width() * f.boundingBox.height()).toFloat()
+
+        val s = evaluator.face(ts, eye, yaw, pitch, roll, area)
+        s?.let(callback)
+    }
+}
+#FocusEvaluvator.kt:
+  package com.example.spectralfocusteacher
+
+import java.util.*
+import kotlin.math.*
+
+class FocusEvaluator {
+    private data class F(val t: Long, val eye: Float, val yaw: Float, val pitch: Float, val roll: Float, val area: Float)
+
+    private val win = LinkedList<F>()
+    private var lastMin = -1L
+    private var noFaceMs = 0L
+
+    fun noFace(t: Long): FocusSample? {
+        noFaceMs += 1000
+        return compute(t)
+    }
+
+    fun face(t: Long, eye: Float, yaw: Float, pitch: Float, roll: Float, area: Float): FocusSample? {
+        noFaceMs = 0
+        win.add(F(t, eye, yaw, pitch, roll, area))
+        val cut = t - 70_000
+        while (win.isNotEmpty() && win.first.t < cut) win.removeFirst()
+        return compute(t)
+    }
+
+    private fun compute(t: Long): FocusSample {
+        if (win.isEmpty()) {
+            val post = if (noFaceMs > 10_000) "Away" else null
+            val dist = if (noFaceMs > 5000) "Distracted" else null
+            return FocusSample(t, null, null, null, null, null, 10, post, dist)
+        }
+
+        val eye = win.map { it.eye }.average().toFloat()
+        val yaw = win.map { it.yaw }.average().toFloat()
+        val pitch = win.map { it.pitch }.average().toFloat()
+        val roll = win.map { it.roll }.average().toFloat()
+        val area = win.map { it.area }.average().toFloat()
+
+        val eyeScore = ((eye - 0.3f) / 0.7f).coerceIn(0f, 1f)
+        val yawPen = abs(yaw) / 30f
+        val pitchPen = abs(pitch) / 25f
+        val headScore = 1f - max(yawPen, pitchPen).coerceIn(0f, 1f)
+
+        val base = win.map { it.area }.sorted()[win.size / 2]
+        val dist = (area / base).coerceIn(0.5f, 1f)
+
+        val score = (eyeScore * 0.5f + headScore * 0.3f + dist * 0.2f)
+        val minuteScore = (score * 100).roundToInt().coerceIn(0, 100)
+
+        val posture = when {
+            pitch > 18 -> "Up"
+            pitch < -18 -> "Down"
+            abs(roll) > 20 -> "Tilt"
+            dist < 0.7f -> "Far"
+            else -> null
+        }
+
+        val distract = when {
+            eye < 0.25 -> "Sleepy"
+            abs(yaw) > 25 -> "Away"
+            noFaceMs > 8000 -> "Gone"
+            else -> null
+        }
+
+        return FocusSample(t, eye, yaw, pitch, roll, area, minuteScore, posture, distract)
+    }
+}
+ #FeedbackManager.kt:
+     package com.example.spectralfocusteacher
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
+
+object FeedbackManager {
+    fun posture(ctx: Context, e: String) {
+        val m = when (e) {
+            "Down" -> "Sit up straight"
+            "Far" -> "Move closer"
+            "Up" -> "Lower screen"
+            "Tilt" -> "Keep head straight"
+            "Away" -> "You're away"
+            else -> "Adjust posture"
+        }
+        show(ctx, m)
+    }
+
+    fun distraction(ctx: Context, e: String) {
+        val m = when (e) {
+            "Sleepy" -> "Take a break"
+            "Away" -> "Refocus"
+            "Gone" -> "Welcome back"
+            else -> "Stay focused"
+        }
+        show(ctx, m)
+    }
+
+    private fun show(ctx: Context, m: String) {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(ctx, m, Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+#activity_main.xml
+    <?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"/>
+
+#AndroidManifest.xml
+    <manifest package="com.example.spectralfocusteacher"
+    xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.CAMERA"/>
+
+    <application
+        android:label="SpectralFocusTeacher"
+        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+
+        <activity android:name=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+
+    </application>
+</manifest>
+
+
+
+
+
